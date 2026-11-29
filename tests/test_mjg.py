@@ -44,6 +44,24 @@ public class LegacyService extends WebSecurityConfigurerAdapter {
 
 
 class ModernJavaGuidanceTests(unittest.TestCase):
+    def test_unresolved_nested_maven_property_is_not_a_java_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pom.xml").write_text(
+                "<project><properties><java.version>${target}</java.version>"
+                "<target>${jdk17}</target></properties></project>", encoding="utf-8"
+            )
+            self.assertIsNone(detect_project(root).java_version)
+
+    def test_unresolved_nested_maven_property_is_not_a_boot_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pom.xml").write_text(
+                "<project><properties><spring-boot.version>${target}</spring-boot.version>"
+                "<target>${boot3.4}</target></properties></project>", encoding="utf-8"
+            )
+            self.assertIsNone(detect_project(root).spring_boot_version)
+
     def test_detect_maven_java21_boot33(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

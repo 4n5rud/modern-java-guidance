@@ -65,8 +65,8 @@ def _resolve_maven_prop(raw: str | None, props: dict[str, str]) -> str | None:
     val = raw.strip()
     m = re.fullmatch(r"\$\{([^}]+)\}", val)
     if m:
-        return props.get(m.group(1).strip())
-    return val
+        val = props.get(m.group(1).strip())
+    return val if val is not None and "${" not in val else None
 
 
 def _detect_from_pom(pom_path: Path) -> ProjectProfile:
