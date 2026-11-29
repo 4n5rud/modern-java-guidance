@@ -14,10 +14,13 @@ class ProjectProfile:
     spring_boot_version: tuple[int, int, int] | None
     source_file: str | None
     uses_spring_security: bool = False
+    unresolved_maven_java: bool = False
 
     @property
-    def effective_java(self) -> int:
-        return self.java_version if self.java_version is not None else 21
+    def effective_java(self) -> int | None:
+        if self.java_version is not None or self.unresolved_maven_java:
+            return self.java_version
+        return 21
 
     @property
     def effective_boot(self) -> tuple[int, int, int] | None:
@@ -63,10 +66,17 @@ def _resolve_maven_prop(raw: str | None, props: dict[str, str]) -> str | None:
     if not raw:
         return None
     val = raw.strip()
-    m = re.fullmatch(r"\$\{([^}]+)\}", val)
-    if m:
-        val = props.get(m.group(1).strip())
-    return val if val is not None and "${" not in val else None
+    seen: set[str] = set()
+    for _ in range(32):
+        m = re.fullmatch(r"\$\{([^}]+)\}", val)
+        if not m:
+            return val if "${" not in val else None
+        key = m.group(1).strip()
+        if key in seen or key not in props:
+            return None
+        seen.add(key)
+        val = props[key].strip()
+    return val if "${" not in val else None
 
 
 def _detect_from_pom(pom_path: Path) -> ProjectProfile:
@@ -91,9 +101,18 @@ def _detect_from_pom(pom_path: Path) -> ProjectProfile:
                 if child.text and child.text.strip():
                     props[strip_ns(child.tag)] = child.text.strip()
 
+    unresolved_java = False
+
+    def parse_java(raw: str | None) -> int | None:
+        nonlocal unresolved_java
+        resolved = _resolve_maven_prop(raw, props)
+        if resolved is None and raw and "${" in raw:
+            unresolved_java = True
+        return _parse_java_int(resolved)
+
     for key in ("java.version", "maven.compiler.release", "maven.compiler.source", "maven.compiler.target"):
         if key in props:
-            parsed = _parse_java_int(_resolve_maven_prop(props[key], props))
+            parsed = parse_java(props[key])
             if parsed is not None:
                 java_ver = parsed
                 break
@@ -104,6 +123,17 @@ def _detect_from_pom(pom_path: Path) -> ProjectProfile:
             if parsed_boot is not None:
                 boot_ver = parsed_boot
                 break
+
+    compiler_settings = {
+        setting
+        for plugin in root.iter()
+        if strip_ns(plugin.tag) == "plugin"
+        and any(strip_ns(child.tag) == "artifactId" and child.text == "maven-compiler-plugin" for child in plugin)
+        for config in plugin.iter()
+        if strip_ns(config.tag) == "configuration"
+        for setting in config
+        if strip_ns(setting.tag) in {"release", "source", "target"}
+    } if java_ver is None else set()
 
     # Pass 2: inspect <parent>, <dependency> (including BOM in <dependencyManagement>), and compiler config
     for elem in root.iter():
@@ -135,11 +165,14 @@ def _detect_from_pom(pom_path: Path) -> ProjectProfile:
                 if parsed_boot is not None:
                     boot_ver = parsed_boot
         elif tag in {"release", "source", "target"} and java_ver is None:
-            parsed = _parse_java_int(_resolve_maven_prop(elem.text, props))
+            parsed = (
+                parse_java(elem.text) if elem in compiler_settings
+                else _parse_java_int(_resolve_maven_prop(elem.text, props))
+            )
             if parsed is not None:
                 java_ver = parsed
 
-    return ProjectProfile(java_ver, boot_ver, str(pom_path), uses_security)
+    return ProjectProfile(java_ver, boot_ver, str(pom_path), uses_security, unresolved_java)
 
 
 def _detect_from_version_catalog(toml_path: Path) -> ProjectProfile:
@@ -222,9 +255,11 @@ def detect_project(start_path: Path) -> ProjectProfile:
     boot_ver: tuple[int, int, int] | None = None
     uses_security = False
     source_file: str | None = None
+    unresolved_java = False
 
     def _merge(candidate: ProjectProfile) -> None:
-        nonlocal java_ver, boot_ver, uses_security, source_file
+        nonlocal java_ver, boot_ver, uses_security, source_file, unresolved_java
+        unresolved_java = unresolved_java or candidate.unresolved_maven_java
         if source_file is None:
             source_file = candidate.source_file
         if java_ver is None and candidate.java_version is not None:
@@ -263,4 +298,4 @@ def detect_project(start_path: Path) -> ProjectProfile:
         if (directory / ".git").exists():
             break
 
-    return ProjectProfile(java_ver, boot_ver, source_file, uses_security)
+    return ProjectProfile(java_ver, boot_ver, source_file, uses_security, unresolved_java)

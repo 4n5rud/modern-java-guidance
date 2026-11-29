@@ -399,7 +399,8 @@ def _scan_autowired_field_injection(
 
 
 def _rule_enabled(rule_min_java: int, rule_min_boot: tuple[int, int, int] | None, profile: ProjectProfile) -> bool:
-    if profile.effective_java < rule_min_java:
+    java_ver = profile.effective_java
+    if java_ver is None or java_ver < rule_min_java:
         return False
     if rule_min_boot is not None:
         if profile.effective_boot is None or profile.effective_boot < rule_min_boot:
