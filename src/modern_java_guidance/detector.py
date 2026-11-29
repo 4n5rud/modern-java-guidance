@@ -26,6 +26,17 @@ class ProjectProfile:
     def effective_boot(self) -> tuple[int, int, int] | None:
         return self.spring_boot_version
 
+    def enables_rule(self, min_java: int, min_boot: tuple[int, int, int] | None) -> bool:
+        java = self.effective_java
+        if min_boot is not None:
+            boot = self.effective_boot
+            if boot is None or boot < min_boot:
+                return False
+            if java is None and (3, 0, 0) <= boot < (5, 0, 0):
+                # Spring Boot 3 and 4 require at least Java 17.
+                java = 17
+        return java is not None and java >= min_java
+
     def to_dict(self) -> dict[str, object]:
         return {
             "java_version": self.java_version,
@@ -93,13 +104,21 @@ def _detect_from_pom(pom_path: Path) -> ProjectProfile:
     def strip_ns(tag: str) -> str:
         return tag.split("}", 1)[-1]
 
-    # Pass 1: collect <properties> so ${...} placeholders resolve reliably
+    profiles = root.findall("./{*}profiles/{*}profile")
+    # Inspect the default build. Explicit and environment-driven activation
+    # require an effective POM.
+    default_profiles = [
+        profile for profile in profiles
+        if len(activation := profile.findall("./{*}activation/*")) == 1
+        and strip_ns(activation[0].tag) == "activeByDefault"
+        and (activation[0].text or "").strip().lower() == "true"
+    ]
+    sections = [root, *default_profiles]
     props: dict[str, str] = {}
-    for elem in root.iter():
-        if strip_ns(elem.tag) == "properties":
-            for child in elem:
-                if child.text and child.text.strip():
-                    props[strip_ns(child.tag)] = child.text.strip()
+    for section in sections:
+        for child in section.findall("./{*}properties/*"):
+            if child.text and child.text.strip():
+                props[strip_ns(child.tag)] = child.text.strip()
 
     unresolved_java = False
 
@@ -124,19 +143,32 @@ def _detect_from_pom(pom_path: Path) -> ProjectProfile:
                 boot_ver = parsed_boot
                 break
 
-    compiler_settings = {
-        setting
-        for plugin in root.iter()
-        if strip_ns(plugin.tag) == "plugin"
-        and any(strip_ns(child.tag) == "artifactId" and child.text == "maven-compiler-plugin" for child in plugin)
-        for config in plugin.iter()
-        if strip_ns(config.tag) == "configuration"
-        for setting in config
-        if strip_ns(setting.tag) in {"release", "source", "target"}
-    } if java_ver is None else set()
+    if java_ver is None:
+        compiler_settings = (
+            setting
+            for plugin_path in (
+                "./{*}build/{*}plugins/{*}plugin",
+                "./{*}build/{*}pluginManagement/{*}plugins/{*}plugin",
+            )
+            for section in reversed(sections)
+            for plugin in section.findall(plugin_path)
+            if plugin.findtext("./{*}artifactId", "").strip() == "maven-compiler-plugin"
+            for path in ("./{*}configuration/*", "./{*}executions/{*}execution/{*}configuration/*")
+            for setting in plugin.findall(path)
+            if strip_ns(setting.tag) in {"release", "source", "target"}
+        )
+        for setting in compiler_settings:
+            java_ver = parse_java(setting.text)
+            if java_ver is not None:
+                break
 
-    # Pass 2: inspect <parent>, <dependency> (including BOM in <dependencyManagement>), and compiler config
+    # Profile-local BOMs are also conditional and cannot establish the Boot version.
+    inactive_elements = {
+        elem for profile in profiles if profile not in default_profiles for elem in profile.iter()
+    }
     for elem in root.iter():
+        if elem in inactive_elements:
+            continue
         tag = strip_ns(elem.tag)
         if tag == "parent":
             artifact_id = None
@@ -164,14 +196,6 @@ def _detect_from_pom(pom_path: Path) -> ProjectProfile:
                 parsed_boot = _parse_boot_tuple(_resolve_maven_prop(version, props))
                 if parsed_boot is not None:
                     boot_ver = parsed_boot
-        elif tag in {"release", "source", "target"} and java_ver is None:
-            parsed = (
-                parse_java(elem.text) if elem in compiler_settings
-                else _parse_java_int(_resolve_maven_prop(elem.text, props))
-            )
-            if parsed is not None:
-                java_ver = parsed
-
     return ProjectProfile(java_ver, boot_ver, str(pom_path), uses_security, unresolved_java)
 
 

@@ -189,17 +189,7 @@ def _yaml_escape(text: str) -> str:
 
 
 def filter_semgrep_rules(profile: ProjectProfile) -> list[SemgrepRuleSpec]:
-    java_ver = profile.effective_java
-    boot_ver = profile.effective_boot
-    selected: list[SemgrepRuleSpec] = []
-    for spec in SEMGREP_RULES:
-        if java_ver is None or java_ver < spec.min_java:
-            continue
-        if spec.min_boot is not None:
-            if boot_ver is None or boot_ver < spec.min_boot:
-                continue
-        selected.append(spec)
-    return selected
+    return [spec for spec in SEMGREP_RULES if profile.enables_rule(spec.min_java, spec.min_boot)]
 
 
 def export_semgrep_yaml(profile: ProjectProfile) -> str:

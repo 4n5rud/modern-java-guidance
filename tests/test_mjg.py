@@ -46,6 +46,65 @@ public class LegacyService extends WebSecurityConfigurerAdapter {
 
 
 class ModernJavaGuidanceTests(unittest.TestCase):
+    def test_inactive_maven_profile_does_not_disable_java_rules(self) -> None:
+        for configuration in (
+            "<properties><java.version>${profile.jdk}</java.version></properties>",
+            "<build><plugins><plugin><artifactId>maven-compiler-plugin</artifactId>"
+            "<configuration><release>${profile.jdk}</release></configuration>"
+            "</plugin></plugins></build>",
+        ):
+            with self.subTest(configuration=configuration), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "pom.xml").write_text(
+                    "<project><profiles><profile><id>optional</id>"
+                    f"{configuration}</profile></profiles></project>", encoding="utf-8",
+                )
+                (root / "Example.java").write_text(
+                    "class Example { void run() { Executors.newFixedThreadPool(4); } }",
+                    encoding="utf-8",
+                )
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(main(["check", str(root), "--strict", "--json"]), 1)
+                self.assertIn("JAVA-010", {f["rule_id"] for f in json.loads(output.getvalue())["findings"]})
+
+    def test_known_boot_version_keeps_boot_rules_when_maven_java_is_unresolved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pom.xml").write_text(
+                "<project><properties><java.version>${env.JAVA_RELEASE}</java.version>"
+                "<spring-boot.version>3.4.0</spring-boot.version></properties></project>",
+                encoding="utf-8",
+            )
+            (root / "Example.java").write_text(
+                "import javax.persistence.Entity;\n"
+                "class Example { void run() { Executors.newFixedThreadPool(4); } }",
+                encoding="utf-8",
+            )
+            profile = detect_project(root)
+            self.assertIsNone(profile.effective_java)
+            self.assertEqual({f.rule_id for f in scan_target(root, profile)}, {"BOOT-001"})
+            exported = {rule.rule_id for rule in filter_semgrep_rules(profile)}
+            self.assertIn("BOOT-001", exported)
+            self.assertNotIn("JAVA-010", exported)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["check", str(root), "--strict"]), 1)
+                self.assertEqual(main(["check", str(root), "--strict", "--java", "11"]), 0)
+
+    def test_maven_default_profile_and_managed_compiler_settings_are_detected(self) -> None:
+        for settings in (
+            "<profiles><profile><id>default</id>"
+            "<activation><activeByDefault>true</activeByDefault></activation>"
+            "<properties><java.version>8</java.version></properties></profile></profiles>",
+            "<build><pluginManagement><plugins><plugin><artifactId>maven-compiler-plugin</artifactId>"
+            "<configuration><release>8</release></configuration>"
+            "</plugin></plugins></pluginManagement></build>",
+        ):
+            with self.subTest(settings=settings), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "pom.xml").write_text(f"<project>{settings}</project>", encoding="utf-8")
+                self.assertEqual(detect_project(root).java_version, 8)
+
     def test_resolves_nested_maven_versions_and_gates_java_rules(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
